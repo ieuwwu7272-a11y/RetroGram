@@ -10,31 +10,25 @@ const io = new Server(server);
 const PORT = process.env.PORT || 5000;
 const ADMIN_USERNAME = process.env.ADMIN_USERNAME || 'RetroGramAdmin';
 
-const MAX_MESSAGES = 200;
+const MAX_MESSAGES = 100;
 const MAX_MSG_LENGTH = 500;
 const RATE_COUNT = 5;
 const RATE_WINDOW = 3000;
 
-// In-memory storage
-const users = {};        // { username: { password, badge, links, banned, banReason, registered } }
-const onlineUsers = {};  // { socketId: username }
-const messages = [];     // last 200 messages
+const users = {};
+const onlineUsers = {};
+const privateMessages = {};
 const rateLimitMap = {};
-const typingUsers = new Set();
+const dmTyping = {};
 
 function escapeHtml(str) {
   return String(str || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#x27;');
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#x27;');
 }
-
 function hashPwd(pwd) {
   return crypto.createHash('sha256').update(String(pwd) + 'rg_salt_2024').digest('hex');
 }
-
 function checkRate(sid) {
   const now = Date.now();
   if (!rateLimitMap[sid] || now > rateLimitMap[sid].resetAt) {
@@ -45,28 +39,18 @@ function checkRate(sid) {
   rateLimitMap[sid].count++;
   return true;
 }
-
 function broadcastUsers() {
-  const list = Object.values(onlineUsers).map(u => ({
-    username: u,
-    badge: users[u]?.badge || null,
-    links: users[u]?.links || 0,
+  const list = Object.entries(users).map(([u, d]) => ({
+    username: u, badge: d.badge, links: d.links,
+    online: Object.values(onlineUsers).includes(u), banned: d.banned,
   }));
-  io.emit('userList', list);
+  io.emit('allUsers', list);
 }
-
-function addMsg(msg) {
-  messages.push(msg);
-  if (messages.length > MAX_MESSAGES) messages.shift();
-}
-
+function getDMKey(a, b) { return [a, b].sort().join(':'); }
 function getAdminUserList() {
   return Object.entries(users).map(([u, d]) => ({
-    username: u,
-    badge: d.badge,
-    links: d.links,
-    banned: d.banned,
-    banReason: d.banReason,
+    username: u, badge: d.badge, links: d.links,
+    banned: d.banned, banReason: d.banReason, registered: d.registered,
     online: Object.values(onlineUsers).includes(u),
   }));
 }
@@ -75,23 +59,13 @@ function loginUser(socket, username) {
   if (users[username]?.banned) {
     return socket.emit('authError', { message: `Вы заблокированы: ${users[username].banReason || 'без причины'}` });
   }
-  // Kick existing session
   const existing = [...io.sockets.sockets.values()].find(s => s.id !== socket.id && onlineUsers[s.id] === username);
-  if (existing) {
-    existing.emit('kicked', {});
-    delete onlineUsers[existing.id];
-  }
+  if (existing) { existing.emit('kicked', {}); delete onlineUsers[existing.id]; }
   onlineUsers[socket.id] = username;
   socket.emit('authSuccess', {
-    username,
-    badge: users[username]?.badge || null,
-    links: users[username]?.links || 0,
-    isAdmin: username === ADMIN_USERNAME,
+    username, badge: users[username]?.badge || null,
+    links: users[username]?.links || 0, isAdmin: username === ADMIN_USERNAME,
   });
-  socket.emit('messageHistory', messages);
-  const sys = { id: crypto.randomUUID(), type: 'system', text: `${username} присоединился к чату`, timestamp: Date.now() };
-  addMsg(sys);
-  io.emit('systemMessage', sys);
   broadcastUsers();
 }
 
@@ -115,27 +89,49 @@ io.on('connection', socket => {
     loginUser(socket, u);
   });
 
-  socket.on('sendMessage', ({ text }) => {
+  socket.on('getAllUsers', () => {
+    const username = onlineUsers[socket.id];
+    if (!username) return;
+    socket.emit('allUsers', Object.entries(users).map(([u, d]) => ({
+      username: u, badge: d.badge, links: d.links,
+      online: Object.values(onlineUsers).includes(u), banned: d.banned,
+    })));
+  });
+
+  socket.on('openDM', ({ username: target }) => {
+    const username = onlineUsers[socket.id];
+    if (!username || !users[target]) return;
+    const key = getDMKey(username, target);
+    socket.emit('dmHistory', { with: target, messages: privateMessages[key] || [] });
+  });
+
+  socket.on('sendDM', ({ to, text }) => {
     const username = onlineUsers[socket.id];
     if (!username) return;
     if (users[username]?.banned) return socket.emit('banned', { reason: users[username].banReason });
     if (!checkRate(socket.id)) return socket.emit('rateLimit', {});
+    if (!users[to]) return;
     const safe = escapeHtml(String(text || '').trim()).slice(0, MAX_MSG_LENGTH);
     if (!safe) return;
+    const key = getDMKey(username, to);
+    if (!privateMessages[key]) privateMessages[key] = [];
     const msg = {
-      id: crypto.randomUUID(), type: 'message', username, text: safe,
-      timestamp: Date.now(), badge: users[username]?.badge || null, links: users[username]?.links || 0,
+      id: crypto.randomUUID(), from: username, to,
+      text: safe, timestamp: Date.now(),
+      badge: users[username]?.badge || null, links: users[username]?.links || 0,
     };
-    addMsg(msg);
-    io.emit('message', msg);
+    privateMessages[key].push(msg);
+    if (privateMessages[key].length > MAX_MESSAGES) privateMessages[key].shift();
+    const recipientSocket = [...io.sockets.sockets.values()].find(s => onlineUsers[s.id] === to);
+    if (recipientSocket) recipientSocket.emit('dmMessage', msg);
+    socket.emit('dmMessage', msg);
   });
 
-  socket.on('typing', isTyping => {
-    const u = onlineUsers[socket.id];
-    if (!u) return;
-    if (isTyping) typingUsers.add(u);
-    else typingUsers.delete(u);
-    io.emit('typingUpdate', [...typingUsers]);
+  socket.on('dmTyping', ({ to, isTyping }) => {
+    const username = onlineUsers[socket.id];
+    if (!username) return;
+    const recipientSocket = [...io.sockets.sockets.values()].find(s => onlineUsers[s.id] === to);
+    if (recipientSocket) recipientSocket.emit('dmTypingUpdate', { from: username, isTyping });
   });
 
   socket.on('getProfile', ({ username }) => {
@@ -152,7 +148,6 @@ io.on('connection', socket => {
     if (onlineUsers[socket.id] !== ADMIN_USERNAME) return;
     socket.emit('adminUserList', getAdminUserList());
   });
-
   socket.on('admin_ban', ({ username, reason }) => {
     if (onlineUsers[socket.id] !== ADMIN_USERNAME) return;
     if (!users[username]) return socket.emit('adminMsg', { ok: false, text: 'Пользователь не найден' });
@@ -165,16 +160,14 @@ io.on('connection', socket => {
     socket.emit('adminMsg', { ok: true, text: `${username} заблокирован` });
     socket.emit('adminUserList', getAdminUserList());
   });
-
   socket.on('admin_unban', ({ username }) => {
     if (onlineUsers[socket.id] !== ADMIN_USERNAME) return;
     if (!users[username]) return socket.emit('adminMsg', { ok: false, text: 'Пользователь не найден' });
-    users[username].banned = false;
-    users[username].banReason = '';
+    users[username].banned = false; users[username].banReason = '';
+    broadcastUsers();
     socket.emit('adminMsg', { ok: true, text: `${username} разблокирован` });
     socket.emit('adminUserList', getAdminUserList());
   });
-
   socket.on('admin_setBadge', ({ username, badge }) => {
     if (onlineUsers[socket.id] !== ADMIN_USERNAME) return;
     if (!users[username]) return socket.emit('adminMsg', { ok: false, text: 'Пользователь не найден' });
@@ -183,7 +176,6 @@ io.on('connection', socket => {
     socket.emit('adminMsg', { ok: true, text: badge ? `Значок "${badge}" выдан ${username}` : `Значок убран у ${username}` });
     socket.emit('adminUserList', getAdminUserList());
   });
-
   socket.on('admin_setLinks', ({ username, amount }) => {
     if (onlineUsers[socket.id] !== ADMIN_USERNAME) return;
     if (!users[username]) return socket.emit('adminMsg', { ok: false, text: 'Пользователь не найден' });
@@ -192,24 +184,18 @@ io.on('connection', socket => {
     socket.emit('adminMsg', { ok: true, text: `Links ${username}: ${users[username].links}` });
     socket.emit('adminUserList', getAdminUserList());
   });
-
-  socket.on('admin_clearChat', () => {
+  socket.on('admin_clearDMs', ({ username }) => {
     if (onlineUsers[socket.id] !== ADMIN_USERNAME) return;
-    messages.length = 0;
-    io.emit('chatCleared');
-    socket.emit('adminMsg', { ok: true, text: 'Чат очищен' });
+    const keys = Object.keys(privateMessages).filter(k => k.includes(username));
+    keys.forEach(k => delete privateMessages[k]);
+    socket.emit('adminMsg', { ok: true, text: `Переписка ${username} очищена` });
   });
 
   socket.on('disconnect', () => {
     const u = onlineUsers[socket.id];
     if (u) {
-      typingUsers.delete(u);
-      io.emit('typingUpdate', [...typingUsers]);
       delete onlineUsers[socket.id];
       delete rateLimitMap[socket.id];
-      const sys = { id: crypto.randomUUID(), type: 'system', text: `${u} покинул чат`, timestamp: Date.now() };
-      addMsg(sys);
-      io.emit('systemMessage', sys);
       broadcastUsers();
     }
   });
@@ -246,6 +232,8 @@ const HTML = `<!DOCTYPE html>
   --orange:#f97316;
   --shadow:0 8px 32px rgba(0,0,0,0.5);
   --shadow2:0 4px 16px rgba(0,0,0,0.3);
+  --nav-h:60px;
+  --top-h:56px;
 }
 html,body{height:100%;width:100%;overflow:hidden;
   font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;
@@ -254,7 +242,7 @@ html,body{height:100%;width:100%;overflow:hidden;
 ::-webkit-scrollbar-thumb{background:var(--glass3);border-radius:4px}
 
 /* ── PAGE SWITCHING ── */
-.page{display:none;width:100%;height:100%}
+.page{display:none;width:100%;height:100%;flex-direction:column}
 .page.active{display:flex}
 
 /* ── AUTH ── */
@@ -317,12 +305,14 @@ html,body{height:100%;width:100%;overflow:hidden;
   font-size:13px;color:var(--red);margin-top:12px;display:none;
 }
 
-/* ── CHAT LAYOUT ── */
-#chatPage{flex-direction:column}
+/* ── APP PAGE ── */
+#appPage{position:relative}
+
+/* ── TOPBAR ── */
 .topbar{
-  display:flex;align-items:center;padding:0 16px;height:56px;
-  background:rgba(10,10,20,0.85);border-bottom:1px solid var(--border);
-  backdrop-filter:blur(20px);gap:12px;flex-shrink:0;z-index:10;
+  display:flex;align-items:center;padding:0 12px;height:var(--top-h);
+  background:rgba(10,10,20,0.9);border-bottom:1px solid var(--border);
+  backdrop-filter:blur(20px);gap:10px;flex-shrink:0;z-index:10;
 }
 .topbar-logo{display:flex;align-items:center;gap:10px;flex:1;min-width:0}
 .topbar-logo-icon{
@@ -330,82 +320,79 @@ html,body{height:100%;width:100%;overflow:hidden;
   background:linear-gradient(135deg,var(--accent),var(--purple));
   display:flex;align-items:center;justify-content:center;font-size:18px;
 }
-.topbar-name{font-weight:700;font-size:17px;white-space:nowrap}
-.topbar-sub{font-size:12px;color:var(--accent);font-weight:500;white-space:nowrap}
-.topbar-actions{display:flex;gap:8px;align-items:center;flex-shrink:0}
-.icon-btn{
+.topbar-name{font-weight:700;font-size:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.topbar-sub{font-size:12px;color:var(--text2);white-space:nowrap}
+.topbar-sub.on{color:var(--green)}
+.back-btn{
   width:36px;height:36px;border-radius:50%;border:none;
-  background:var(--glass);cursor:pointer;color:var(--text2);
-  display:flex;align-items:center;justify-content:center;font-size:18px;transition:.2s;
+  background:var(--glass);cursor:pointer;color:var(--text);
+  display:flex;align-items:center;justify-content:center;font-size:20px;
+  transition:.2s;flex-shrink:0;
 }
-.icon-btn:hover{background:var(--glass2);color:var(--text)}
-.menu-toggle{display:none}
-.chat-body{display:flex;flex:1;overflow:hidden}
+.back-btn:hover{background:var(--glass2)}
 
-/* ── SIDEBAR ── */
-.sidebar{
-  width:260px;flex-shrink:0;
-  background:rgba(10,10,20,0.65);
-  border-right:1px solid var(--border);
-  backdrop-filter:blur(20px);
+/* ── CONTENT AREA ── */
+.content-area{
+  flex:1;overflow:hidden;position:relative;
   display:flex;flex-direction:column;
 }
-.sidebar-header{padding:14px 16px;border-bottom:1px solid var(--border)}
-.sidebar-title{font-size:12px;font-weight:600;color:var(--text2);text-transform:uppercase;letter-spacing:.8px}
-.online-count{display:flex;align-items:center;gap:5px;font-size:12px;color:var(--green);margin-top:4px}
-.dot-green{width:7px;height:7px;border-radius:50%;background:var(--green);animation:pulse 2s infinite;flex-shrink:0}
-@keyframes pulse{0%,100%{opacity:1}50%{opacity:.4}}
-.user-list{flex:1;overflow-y:auto;padding:6px}
-.user-item{
-  display:flex;align-items:center;gap:10px;padding:9px 10px;
-  border-radius:10px;cursor:pointer;transition:.15s;
+
+/* ── VIEWS ── */
+.view{display:none;flex:1;flex-direction:column;overflow:hidden}
+.view.active{display:flex}
+
+/* ── CONTACTS VIEW ── */
+.contacts-search-wrap{
+  padding:12px 12px 8px;
+  background:rgba(10,10,20,0.6);border-bottom:1px solid var(--border);
+  flex-shrink:0;
 }
-.user-item:hover{background:var(--glass)}
-.av{
-  width:36px;height:36px;border-radius:50%;flex-shrink:0;
+.contacts-search{
+  width:100%;padding:10px 14px;
+  background:var(--glass2);border:1px solid var(--border2);
+  border-radius:14px;color:var(--text);font-size:14px;outline:none;transition:.2s;
+}
+.contacts-search:focus{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent3)}
+.contacts-search::placeholder{color:var(--text3)}
+.contacts-list{flex:1;overflow-y:auto;padding:6px}
+.contact-item{
+  display:flex;align-items:center;gap:12px;padding:10px 12px;
+  border-radius:14px;cursor:pointer;transition:.15s;margin-bottom:2px;
+  border:1px solid transparent;
+}
+.contact-item:hover{background:var(--glass);border-color:var(--border)}
+.contact-item:active{background:var(--glass2)}
+.ci-av{
+  width:46px;height:46px;border-radius:50%;flex-shrink:0;
   display:flex;align-items:center;justify-content:center;
-  font-size:15px;font-weight:700;color:#fff;position:relative;
+  font-size:18px;font-weight:700;color:#fff;position:relative;
 }
-.av.sm{width:30px;height:30px;font-size:13px}
-.av-dot{
-  position:absolute;bottom:0;right:0;width:10px;height:10px;
+.av-dot-sm{
+  position:absolute;bottom:1px;right:1px;width:11px;height:11px;
   border-radius:50%;background:var(--green);border:2px solid var(--bg);
 }
-.user-info{flex:1;min-width:0}
-.uname-row{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
-.uname{font-size:13px;font-weight:500;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.me-tag{font-size:10px;color:var(--accent);font-weight:700}
-.u-links{font-size:11px;color:var(--gold);margin-top:1px}
-.me-card{padding:12px 16px;border-top:1px solid var(--border);display:flex;align-items:center;gap:10px;flex-shrink:0}
-.me-info{flex:1;min-width:0}
-.me-name{font-size:13px;font-weight:600;display:flex;align-items:center;gap:5px;flex-wrap:wrap}
-.me-links{font-size:11px;color:var(--gold);margin-top:2px}
+.ci-info{flex:1;min-width:0}
+.ci-name{font-size:14px;font-weight:600;display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:3px}
+.ci-meta{font-size:12px;color:var(--text2);display:flex;align-items:center;gap:8px}
+.ci-arrow{color:var(--text3);font-size:16px;flex-shrink:0}
+.contacts-empty{text-align:center;padding:60px 20px;color:var(--text3)}
+.contacts-empty .ei{font-size:48px;margin-bottom:12px}
+.contacts-empty p{font-size:14px}
+.contacts-count{font-size:12px;color:var(--text3);padding:6px 14px 2px;font-weight:500}
 
-/* ── BADGE ── */
-.badge{font-size:11px;padding:2px 7px;border-radius:5px;font-weight:600;white-space:nowrap}
-.badge-developer{background:rgba(42,171,238,0.15);color:var(--accent)}
-.badge-tester{background:rgba(168,85,247,0.15);color:var(--purple)}
-.badge-support{background:rgba(249,115,22,0.15);color:var(--orange)}
-
-/* ── CHAT MAIN ── */
-.chat-main{flex:1;display:flex;flex-direction:column;overflow:hidden;position:relative}
-.msgs-wrap{flex:1;overflow-y:auto;padding:10px 14px;scroll-behavior:smooth}
+/* ── CHAT VIEW ── */
+.msgs-wrap{flex:1;overflow-y:auto;padding:10px 12px;scroll-behavior:smooth}
 .msgs-inner{display:flex;flex-direction:column;gap:3px;min-height:100%;justify-content:flex-end}
-
-/* ── MESSAGES ── */
-.msg{display:flex;gap:10px;padding:3px 0;animation:msgIn .2s ease}
+.msg{display:flex;gap:8px;padding:2px 0;animation:msgIn .2s ease}
 @keyframes msgIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:translateY(0)}}
 .msg-av{
-  width:36px;height:36px;border-radius:50%;flex-shrink:0;
+  width:34px;height:34px;border-radius:50%;flex-shrink:0;
   display:flex;align-items:center;justify-content:center;
-  font-size:14px;font-weight:700;color:#fff;align-self:flex-end;cursor:pointer;
+  font-size:13px;font-weight:700;color:#fff;align-self:flex-end;
 }
-.msg-body{max-width:72%}
+.msg-body{max-width:75%}
 .msg-head{display:flex;align-items:center;gap:5px;margin-bottom:3px;flex-wrap:wrap}
-.msg-uname{font-size:13px;font-weight:600;color:var(--accent);cursor:pointer}
-.msg-uname:hover{text-decoration:underline}
 .msg-time{font-size:11px;color:var(--text3)}
-.msg-links-tag{font-size:11px;color:var(--gold)}
 .bubble{
   background:var(--glass2);border:1px solid var(--border);
   border-radius:18px 18px 18px 4px;
@@ -421,35 +408,29 @@ html,body{height:100%;width:100%;overflow:hidden;
   border-color:rgba(42,171,238,0.28);
   border-radius:18px 18px 4px 18px;
 }
-.sys-msg{text-align:center;padding:5px 0}
-.sys-msg span{
-  font-size:12px;color:var(--text3);
-  background:rgba(255,255,255,0.04);
-  padding:4px 14px;border-radius:20px;
-  border:1px solid var(--border);
-}
-.welcome-msg{display:flex;flex-direction:column;align-items:center;justify-content:center;flex:1;color:var(--text3);padding:40px 20px;text-align:center}
-.welcome-icon{font-size:52px;margin-bottom:14px}
-.welcome-msg h3{font-size:18px;color:var(--text2);font-weight:600;margin-bottom:6px}
-.welcome-msg p{font-size:14px}
+.chat-empty{display:flex;flex-direction:column;align-items:center;justify-content:center;flex:1;
+  color:var(--text3);padding:40px 20px;text-align:center}
+.chat-empty .ce-icon{font-size:52px;margin-bottom:14px}
+.chat-empty h3{font-size:16px;color:var(--text2);font-weight:600;margin-bottom:6px}
+.chat-empty p{font-size:13px}
 
 /* ── TYPING ── */
-.typing-bar{min-height:22px;padding:0 14px 4px;font-size:12px;color:var(--text3);display:flex;align-items:center;gap:6px}
+.typing-bar{min-height:20px;padding:0 12px 4px;font-size:12px;color:var(--text3);display:flex;align-items:center;gap:6px}
 .tdots{display:flex;gap:3px}
 .tdots span{width:5px;height:5px;border-radius:50%;background:var(--text3);animation:td 1.2s infinite}
 .tdots span:nth-child(2){animation-delay:.2s}
 .tdots span:nth-child(3){animation-delay:.4s}
 @keyframes td{0%,60%,100%{transform:translateY(0)}30%{transform:translateY(-5px)}}
 
-/* ── INPUT ── */
+/* ── INPUT BAR ── */
 .input-bar{
-  padding:10px 14px 12px;border-top:1px solid var(--border);
-  background:rgba(10,10,20,0.75);backdrop-filter:blur(20px);
-  display:flex;align-items:flex-end;gap:10px;
+  padding:8px 10px 10px;border-top:1px solid var(--border);
+  background:rgba(10,10,20,0.8);backdrop-filter:blur(20px);
+  display:flex;align-items:flex-end;gap:8px;flex-shrink:0;
 }
 .input-wrap{
   flex:1;background:var(--glass2);border:1px solid var(--border2);
-  border-radius:22px;padding:10px 14px;
+  border-radius:22px;padding:9px 12px;
   display:flex;align-items:flex-end;gap:8px;transition:.2s;
 }
 .input-wrap:focus-within{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent3)}
@@ -462,54 +443,86 @@ html,body{height:100%;width:100%;overflow:hidden;
 .char-count{font-size:11px;color:var(--text3);white-space:nowrap;align-self:flex-end;padding-bottom:2px}
 .char-count.warn{color:var(--red)}
 .send-btn{
-  width:44px;height:44px;border-radius:50%;border:none;flex-shrink:0;
+  width:42px;height:42px;border-radius:50%;border:none;flex-shrink:0;
   background:linear-gradient(135deg,var(--accent),var(--accent2));
-  color:#fff;cursor:pointer;font-size:20px;
+  color:#fff;cursor:pointer;font-size:19px;
   display:flex;align-items:center;justify-content:center;
   transition:.2s;box-shadow:0 4px 14px rgba(42,171,238,0.3);
 }
 .send-btn:hover{transform:scale(1.06)}
 .send-btn:active{transform:scale(.93)}
-
-/* ── SCROLL BTN ── */
 .scroll-btn{
-  position:absolute;bottom:80px;right:14px;
-  width:38px;height:38px;border-radius:50%;
+  position:absolute;bottom:130px;right:12px;
+  width:36px;height:36px;border-radius:50%;
   background:var(--glass2);border:1px solid var(--border2);
-  color:var(--text);cursor:pointer;font-size:18px;
+  color:var(--text);cursor:pointer;font-size:17px;
   display:none;align-items:center;justify-content:center;
   box-shadow:var(--shadow2);backdrop-filter:blur(10px);z-index:5;transition:.2s;
 }
 .scroll-btn.show{display:flex}
 .scroll-btn:hover{background:var(--glass3)}
 
+/* ── BOTTOM NAV ── */
+.bottom-nav{
+  height:var(--nav-h);flex-shrink:0;
+  display:flex;align-items:stretch;
+  background:rgba(10,10,20,0.95);
+  border-top:1px solid var(--border);
+  backdrop-filter:blur(30px);
+  padding-bottom:env(safe-area-inset-bottom);
+}
+.nav-btn{
+  flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;
+  gap:4px;border:none;background:none;cursor:pointer;
+  color:var(--text3);transition:.15s;padding:4px 0;position:relative;
+}
+.nav-btn.active{color:var(--accent)}
+.nav-btn:hover{color:var(--text2);background:var(--glass)}
+.nav-icon{font-size:22px;line-height:1;transition:.15s}
+.nav-btn.active .nav-icon{transform:scale(1.1)}
+.nav-label{font-size:10px;font-weight:600;letter-spacing:.3px}
+.nav-badge{
+  position:absolute;top:6px;right:calc(50% - 18px);
+  width:8px;height:8px;border-radius:50%;
+  background:var(--red);border:2px solid var(--bg);
+  display:none;
+}
+.nav-badge.show{display:block}
+
+/* ── BADGE ── */
+.badge{font-size:10px;padding:2px 6px;border-radius:5px;font-weight:600;white-space:nowrap}
+.badge-developer{background:rgba(42,171,238,0.15);color:var(--accent)}
+.badge-tester{background:rgba(168,85,247,0.15);color:var(--purple)}
+.badge-support{background:rgba(249,115,22,0.15);color:var(--orange)}
+
 /* ── TOAST ── */
 .toast{
-  position:fixed;top:66px;left:50%;transform:translateX(-50%);
-  background:rgba(30,30,50,0.95);border:1px solid var(--border2);color:var(--text);
+  position:fixed;bottom:calc(var(--nav-h) + 14px);left:50%;transform:translateX(-50%);
+  background:rgba(30,30,50,0.96);border:1px solid var(--border2);color:var(--text);
   padding:10px 20px;border-radius:20px;font-size:13px;font-weight:500;
   z-index:500;display:none;backdrop-filter:blur(20px);box-shadow:var(--shadow);
-  white-space:nowrap;
+  white-space:nowrap;max-width:90%;text-overflow:ellipsis;overflow:hidden;
 }
 
-/* ── MODAL ── */
+/* ── MODAL / OVERLAY ── */
 .overlay{
   position:fixed;inset:0;background:rgba(0,0,0,0.72);
   backdrop-filter:blur(10px);z-index:100;
-  display:none;align-items:center;justify-content:center;padding:16px;
+  display:none;align-items:flex-end;justify-content:center;
 }
 .overlay.show{display:flex}
 .modal{
-  background:rgba(12,12,22,0.97);border:1px solid var(--border2);
-  border-radius:20px;width:100%;max-width:440px;
+  background:rgba(12,12,22,0.98);border:1px solid var(--border2);
+  border-radius:24px 24px 0 0;width:100%;max-width:540px;
   backdrop-filter:blur(40px);box-shadow:var(--shadow);
-  animation:fadeUp .22s ease;max-height:90vh;
+  animation:slideUp .25s ease;max-height:88vh;
   display:flex;flex-direction:column;overflow:hidden;
 }
-.modal.wide{max-width:540px}
+@keyframes slideUp{from{transform:translateY(30px);opacity:0}to{transform:translateY(0);opacity:1}}
 .modal-hd{
-  display:flex;align-items:center;padding:18px 20px 0;gap:12px;flex-shrink:0;
+  display:flex;align-items:center;padding:16px 18px 0;gap:12px;flex-shrink:0;
 }
+.modal-drag{width:40px;height:4px;border-radius:2px;background:var(--glass3);margin:0 auto 4px;flex-shrink:0}
 .modal-title{font-size:17px;font-weight:700;flex:1}
 .modal-x{
   width:30px;height:30px;border-radius:50%;border:none;
@@ -517,39 +530,43 @@ html,body{height:100%;width:100%;overflow:hidden;
   display:flex;align-items:center;justify-content:center;font-size:17px;transition:.2s;
 }
 .modal-x:hover{background:var(--glass3);color:var(--text)}
-.modal-bd{padding:18px 20px;overflow-y:auto;flex:1}
+.modal-bd{padding:16px 18px;overflow-y:auto;flex:1}
 
-/* ── PROFILE ── */
-.prof-top{display:flex;align-items:center;gap:16px;margin-bottom:18px}
+/* ── PROFILE MODAL ── */
+.prof-top{display:flex;align-items:center;gap:16px;margin-bottom:16px}
 .prof-av{
-  width:72px;height:72px;border-radius:50%;flex-shrink:0;
+  width:70px;height:70px;border-radius:50%;flex-shrink:0;
   display:flex;align-items:center;justify-content:center;
-  font-size:30px;font-weight:700;color:#fff;
+  font-size:28px;font-weight:700;color:#fff;
   box-shadow:0 0 0 3px rgba(255,255,255,0.1);
 }
-.prof-info h2{font-size:20px;font-weight:700;margin-bottom:5px;display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.prof-info h2{font-size:19px;font-weight:700;margin-bottom:5px;display:flex;align-items:center;gap:7px;flex-wrap:wrap}
 .prof-status-on{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--green)}
 .prof-status-off{font-size:12px;color:var(--text3)}
 .stat-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:14px}
 .stat-box{background:var(--glass);border:1px solid var(--border);border-radius:12px;padding:14px;text-align:center}
 .stat-val{font-size:20px;font-weight:700;color:var(--accent)}
 .stat-lbl{font-size:12px;color:var(--text2);margin-top:3px}
+.dot-green{width:7px;height:7px;border-radius:50%;background:var(--green);animation:pulse 2s infinite;flex-shrink:0}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.4}}
 
-/* ── SETTINGS ── */
+/* ── SETTINGS MODAL ── */
 .me-preview{
   display:flex;align-items:center;gap:12px;padding:14px;
   background:var(--glass);border:1px solid var(--border);
-  border-radius:14px;margin-bottom:18px;
+  border-radius:14px;margin-bottom:16px;
 }
-.settings-section{margin-bottom:18px}
+.me-info .me-name{font-size:14px;font-weight:600;display:flex;align-items:center;gap:5px;flex-wrap:wrap}
+.me-info .me-links{font-size:12px;color:var(--gold);margin-top:3px}
+.settings-section{margin-bottom:16px}
 .settings-section h4{font-size:11px;font-weight:600;color:var(--text3);text-transform:uppercase;letter-spacing:.8px;margin-bottom:10px}
 .sett-item{
-  display:flex;align-items:center;gap:12px;padding:12px;
+  display:flex;align-items:center;gap:12px;padding:11px 12px;
   border-radius:12px;cursor:pointer;transition:.15s;
-  background:var(--glass);border:1px solid var(--border);margin-bottom:8px;
+  background:var(--glass);border:1px solid var(--border);margin-bottom:7px;
 }
 .sett-item:hover{background:var(--glass2)}
-.sett-icon{font-size:19px;width:30px;text-align:center}
+.sett-icon{font-size:18px;width:28px;text-align:center}
 .sett-text{flex:1}
 .sett-text span{display:block;font-size:14px;font-weight:500}
 .sett-text small{font-size:12px;color:var(--text2)}
@@ -558,42 +575,67 @@ html,body{height:100%;width:100%;overflow:hidden;
   width:100%;padding:12px;border:1px solid rgba(255,71,87,0.3);
   background:rgba(255,71,87,0.08);border-radius:12px;
   color:var(--red);font-size:14px;font-weight:500;cursor:pointer;transition:.2s;
+  margin-top:4px;
 }
 .logout-btn:hover{background:rgba(255,71,87,0.15)}
 
-/* ── ADMIN ── */
+/* ── ADMIN MODAL ── */
+.admin-stats{
+  display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:14px;
+}
+.admin-stat{
+  background:var(--glass);border:1px solid var(--border);border-radius:12px;
+  padding:12px 8px;text-align:center;
+}
+.admin-stat-val{font-size:20px;font-weight:700;color:var(--accent)}
+.admin-stat-val.red{color:var(--red)}
+.admin-stat-val.green{color:var(--green)}
+.admin-stat-lbl{font-size:11px;color:var(--text2);margin-top:2px}
+.admin-search-wrap{position:relative;margin-bottom:12px}
 .admin-search{
-  width:100%;padding:10px 14px;margin-bottom:12px;
+  width:100%;padding:10px 14px 10px 36px;
   background:var(--glass);border:1px solid var(--border2);
   border-radius:12px;color:var(--text);font-size:14px;outline:none;
 }
 .admin-search:focus{border-color:var(--accent)}
 .admin-search::placeholder{color:var(--text3)}
-.admin-notice{padding:10px 14px;border-radius:10px;font-size:13px;margin-bottom:12px;display:none}
+.admin-search-ico{position:absolute;left:11px;top:50%;transform:translateY(-50%);font-size:16px;pointer-events:none}
+.admin-notice{padding:10px 14px;border-radius:10px;font-size:13px;margin-bottom:10px;display:none;animation:fadeUp .2s ease}
 .admin-notice.ok{background:rgba(46,213,115,0.1);color:var(--green);border:1px solid rgba(46,213,115,0.2)}
 .admin-notice.err{background:rgba(255,71,87,0.1);color:var(--red);border:1px solid rgba(255,71,87,0.2)}
-.admin-card{background:var(--glass);border:1px solid var(--border);border-radius:12px;padding:14px;margin-bottom:10px}
+.admin-section-title{font-size:11px;font-weight:700;color:var(--text3);text-transform:uppercase;letter-spacing:.8px;padding:4px 2px 8px}
+.admin-card{
+  background:var(--glass);border:1px solid var(--border);border-radius:14px;
+  padding:12px 14px;margin-bottom:8px;transition:.15s;
+}
+.admin-card:hover{border-color:var(--border2)}
 .admin-card-top{display:flex;align-items:center;gap:10px;margin-bottom:10px}
 .admin-uname{font-weight:600;font-size:13px;display:flex;align-items:center;gap:5px;flex-wrap:wrap}
-.admin-meta{font-size:12px;color:var(--text3)}
-.tag-banned{font-size:10px;background:rgba(255,71,87,0.15);color:var(--red);padding:2px 6px;border-radius:4px}
-.tag-online{font-size:10px;background:rgba(46,213,115,0.15);color:var(--green);padding:2px 6px;border-radius:4px}
+.admin-meta{font-size:12px;color:var(--text3);margin-top:2px}
+.admin-tags{display:flex;gap:5px;flex-wrap:wrap;margin-top:4px}
+.tag{font-size:10px;padding:2px 7px;border-radius:5px;font-weight:600}
+.tag-banned{background:rgba(255,71,87,0.15);color:var(--red)}
+.tag-online{background:rgba(46,213,115,0.15);color:var(--green)}
 .admin-acts{display:flex;flex-wrap:wrap;gap:6px}
-.abtn{padding:6px 11px;border-radius:8px;border:none;font-size:12px;font-weight:600;cursor:pointer;transition:.15s}
-.abtn-badge{background:rgba(42,171,238,0.15);color:var(--accent)}
-.abtn-badge:hover{background:rgba(42,171,238,0.25)}
-.abtn-links{background:rgba(255,215,0,0.15);color:var(--gold)}
-.abtn-links:hover{background:rgba(255,215,0,0.25)}
-.abtn-ban{background:rgba(255,71,87,0.15);color:var(--red)}
-.abtn-ban:hover{background:rgba(255,71,87,0.25)}
-.abtn-unban{background:rgba(46,213,115,0.15);color:var(--green)}
-.abtn-unban:hover{background:rgba(46,213,115,0.25)}
-.abtn-clear{
+.abtn{padding:7px 12px;border-radius:9px;border:none;font-size:12px;font-weight:600;cursor:pointer;transition:.15s;display:flex;align-items:center;gap:4px}
+.abtn-badge{background:rgba(42,171,238,0.12);color:var(--accent)}
+.abtn-badge:hover{background:rgba(42,171,238,0.22)}
+.abtn-links{background:rgba(255,215,0,0.12);color:var(--gold)}
+.abtn-links:hover{background:rgba(255,215,0,0.22)}
+.abtn-ban{background:rgba(255,71,87,0.12);color:var(--red)}
+.abtn-ban:hover{background:rgba(255,71,87,0.22)}
+.abtn-unban{background:rgba(46,213,115,0.12);color:var(--green)}
+.abtn-unban:hover{background:rgba(46,213,115,0.22)}
+.abtn-profile{background:var(--glass2);color:var(--text2)}
+.abtn-profile:hover{background:var(--glass3)}
+.admin-danger{margin-top:14px;padding-top:12px;border-top:1px solid var(--border)}
+.admin-danger-title{font-size:11px;font-weight:700;color:var(--red);text-transform:uppercase;letter-spacing:.8px;margin-bottom:10px}
+.abtn-danger{
   width:100%;padding:11px;border-radius:10px;border:1px solid rgba(255,71,87,0.25);
   background:rgba(255,71,87,0.08);color:var(--red);font-size:13px;
-  font-weight:500;cursor:pointer;transition:.2s;margin-top:8px;
+  font-weight:500;cursor:pointer;transition:.2s;margin-bottom:6px;
 }
-.abtn-clear:hover{background:rgba(255,71,87,0.18)}
+.abtn-danger:hover{background:rgba(255,71,87,0.18)}
 .admin-empty{text-align:center;padding:30px;color:var(--text3);font-size:14px}
 
 /* ── SUB-MODAL ── */
@@ -604,7 +646,7 @@ html,body{height:100%;width:100%;overflow:hidden;
 .sub-overlay.show{display:flex}
 .sub-box{
   background:rgba(12,12,22,0.98);border:1px solid var(--border2);
-  border-radius:16px;padding:20px;width:100%;max-width:320px;
+  border-radius:18px;padding:20px;width:100%;max-width:320px;
   box-shadow:var(--shadow);animation:fadeUp .2s ease;
 }
 .sub-box h3{font-size:16px;font-weight:700;margin-bottom:14px}
@@ -621,25 +663,21 @@ html,body{height:100%;width:100%;overflow:hidden;
   border-radius:10px;color:var(--text);font-size:15px;outline:none;
 }
 .links-in:focus{border-color:var(--accent)}
+.ban-in{
+  width:100%;padding:12px 14px;margin-bottom:4px;
+  background:var(--glass);border:1px solid var(--border2);
+  border-radius:10px;color:var(--text);font-size:14px;outline:none;
+}
+.ban-in:focus{border-color:var(--red)}
 .sub-acts{display:flex;gap:8px;margin-top:14px}
 .sbtn{flex:1;padding:10px;border-radius:10px;border:none;font-size:14px;font-weight:600;cursor:pointer;transition:.2s}
 .sbtn-ok{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#fff}
+.sbtn-ok-red{background:linear-gradient(135deg,var(--red),#c0392b);color:#fff}
 .sbtn-cancel{background:var(--glass2);color:var(--text2)}
 .sbtn-cancel:hover{background:var(--glass3)}
 
-/* ── ADMIN TOP BTN ── */
-.admin-top-btn{
-  padding:5px 10px;border-radius:7px;border:none;font-size:11px;font-weight:700;
-  background:rgba(255,215,0,0.15);color:var(--gold);cursor:pointer;transition:.2s;
-  display:none;align-items:center;gap:4px;white-space:nowrap;
-}
-.admin-top-btn:hover{background:rgba(255,215,0,0.25)}
-.admin-top-btn.show{display:flex}
-
-/* ── SIDEBAR OVERLAY (mobile) ── */
-.sidebar-overlay{display:none;position:fixed;inset:0;background:rgba(0,0,0,0.55);z-index:19;backdrop-filter:blur(4px)}
-
-/* ── AVATAR COLORS ── */
+/* ── AV COLORS ── */
+.av,.ci-av,.msg-av,.prof-av,.me-av{display:flex;align-items:center;justify-content:center;font-weight:700;color:#fff}
 .c0{background:linear-gradient(135deg,#3b82f6,#1d4ed8)}
 .c1{background:linear-gradient(135deg,#8b5cf6,#6d28d9)}
 .c2{background:linear-gradient(135deg,#ec4899,#be185d)}
@@ -648,20 +686,6 @@ html,body{height:100%;width:100%;overflow:hidden;
 .c5{background:linear-gradient(135deg,#06b6d4,#0e7490)}
 .c6{background:linear-gradient(135deg,#f59e0b,#b45309)}
 .c7{background:linear-gradient(135deg,#ef4444,#b91c1c)}
-
-/* ── RESPONSIVE ── */
-@media(max-width:640px){
-  .sidebar{
-    position:fixed;left:-270px;top:0;bottom:0;z-index:20;
-    transition:left .28s ease;width:260px;
-    background:rgba(10,10,20,0.98);backdrop-filter:blur(40px);
-  }
-  .sidebar.open{left:0}
-  .sidebar-overlay.open{display:block}
-  .menu-toggle{display:flex}
-  .msg-body,.msg-body.own{max-width:88%}
-  .auth-card{padding:28px 20px}
-}
 </style>
 </head>
 <body>
@@ -693,41 +717,41 @@ html,body{height:100%;width:100%;overflow:hidden;
   </div>
 </div>
 
-<!-- ═══ CHAT PAGE ═══ -->
-<div id="chatPage" class="page">
-  <div class="topbar">
-    <button class="icon-btn menu-toggle" onclick="toggleSidebar()">👥</button>
-    <div class="topbar-logo">
-      <div class="topbar-logo-icon">✈️</div>
+<!-- ═══ APP PAGE ═══ -->
+<div id="appPage" class="page">
+
+  <!-- Topbar -->
+  <div class="topbar" id="topbar">
+    <button class="back-btn" id="backBtn" onclick="goContacts()" style="display:none">‹</button>
+    <div class="topbar-logo" id="topbarLogo">
+      <div class="topbar-logo-icon" id="topbarIcon">✈️</div>
       <div>
-        <div class="topbar-name">RetroGram</div>
-        <div class="topbar-sub" id="topSub">Общий чат</div>
+        <div class="topbar-name" id="topbarName">RetroGram</div>
+        <div class="topbar-sub" id="topbarSub"></div>
       </div>
-    </div>
-    <div class="topbar-actions">
-      <button class="admin-top-btn" id="adminBtn" onclick="openAdmin()">👑 Панель</button>
-      <button class="icon-btn" onclick="openSettings()">⚙️</button>
     </div>
   </div>
 
-  <div class="chat-body">
-    <div class="sidebar-overlay" id="sidebarOv" onclick="closeSidebar()"></div>
-    <div class="sidebar" id="sidebar">
-      <div class="sidebar-header">
-        <div class="sidebar-title">В сети</div>
-        <div class="online-count"><span class="dot-green"></span><span id="onlineCount">0</span> пользователей</div>
+  <!-- Content -->
+  <div class="content-area">
+
+    <!-- CONTACTS VIEW -->
+    <div class="view active" id="contactsView">
+      <div class="contacts-search-wrap">
+        <input class="contacts-search" id="contactsSearch" placeholder="🔍 Найти пользователя..." oninput="filterContacts()" autocomplete="off"/>
       </div>
-      <div class="user-list" id="userList"></div>
-      <div class="me-card" id="meCard"></div>
+      <div class="contacts-count" id="contactsCount"></div>
+      <div class="contacts-list" id="contactsList"></div>
     </div>
 
-    <div class="chat-main">
+    <!-- CHAT VIEW -->
+    <div class="view" id="chatView">
       <div class="msgs-wrap" id="msgsWrap">
         <div class="msgs-inner" id="msgs">
-          <div class="welcome-msg">
-            <div class="welcome-icon">✈️</div>
-            <h3>Добро пожаловать!</h3>
-            <p>Загрузка истории чата...</p>
+          <div class="chat-empty">
+            <div class="ce-icon">💬</div>
+            <h3>Начните общение</h3>
+            <p>Напишите первое сообщение</p>
           </div>
         </div>
       </div>
@@ -741,7 +765,28 @@ html,body{height:100%;width:100%;overflow:hidden;
         <button class="send-btn" onclick="sendMsg()">➤</button>
       </div>
     </div>
+
   </div>
+
+  <!-- Bottom Nav -->
+  <nav class="bottom-nav">
+    <button class="nav-btn active" id="navChats" onclick="navGo('chats')">
+      <span class="nav-icon">💬</span>
+      <span class="nav-label">Чаты</span>
+    </button>
+    <button class="nav-btn" id="navProfile" onclick="openProfile(me?.username)">
+      <span class="nav-icon">👤</span>
+      <span class="nav-label">Профиль</span>
+    </button>
+    <button class="nav-btn" id="navSettings" onclick="openSettings()">
+      <span class="nav-icon">⚙️</span>
+      <span class="nav-label">Настройки</span>
+    </button>
+    <button class="nav-btn" id="navAdmin" onclick="openAdmin()" style="display:none">
+      <span class="nav-icon">👑</span>
+      <span class="nav-label">Панель</span>
+    </button>
+  </nav>
 </div>
 
 <!-- TOAST -->
@@ -750,6 +795,7 @@ html,body{height:100%;width:100%;overflow:hidden;
 <!-- ═══ PROFILE MODAL ═══ -->
 <div class="overlay" id="profileOverlay">
   <div class="modal">
+    <div class="modal-drag"></div>
     <div class="modal-hd">
       <div class="modal-title">Профиль</div>
       <button class="modal-x" onclick="closeOverlay('profileOverlay')">✕</button>
@@ -761,6 +807,7 @@ html,body{height:100%;width:100%;overflow:hidden;
 <!-- ═══ SETTINGS MODAL ═══ -->
 <div class="overlay" id="settingsOverlay">
   <div class="modal">
+    <div class="modal-drag"></div>
     <div class="modal-hd">
       <div class="modal-title">Настройки</div>
       <button class="modal-x" onclick="closeOverlay('settingsOverlay')">✕</button>
@@ -771,16 +818,25 @@ html,body{height:100%;width:100%;overflow:hidden;
 
 <!-- ═══ ADMIN MODAL ═══ -->
 <div class="overlay" id="adminOverlay">
-  <div class="modal wide">
+  <div class="modal">
+    <div class="modal-drag"></div>
     <div class="modal-hd">
-      <div class="modal-title">👑 Панель администратора</div>
+      <div class="modal-title">👑 Администратор</div>
       <button class="modal-x" onclick="closeOverlay('adminOverlay')">✕</button>
     </div>
     <div class="modal-bd">
+      <div class="admin-stats" id="adminStats"></div>
       <div class="admin-notice" id="adminNotice"></div>
-      <input class="admin-search" id="adminSearch" placeholder="🔍 Поиск по имени..." oninput="filterAdminUsers()"/>
+      <div class="admin-search-wrap">
+        <span class="admin-search-ico">🔍</span>
+        <input class="admin-search" id="adminSearch" placeholder="Поиск по нику..." oninput="filterAdminUsers()" autocomplete="off"/>
+      </div>
+      <div class="admin-section-title">Пользователи</div>
       <div id="adminList"></div>
-      <button class="abtn-clear" onclick="adminClearChat()">🗑️ Очистить весь чат</button>
+      <div class="admin-danger">
+        <div class="admin-danger-title">⚠️ Опасная зона</div>
+        <button class="abtn-danger" onclick="adminClearAllDMs()">🗑️ Очистить все личные сообщения</button>
+      </div>
     </div>
   </div>
 </div>
@@ -828,28 +884,34 @@ html,body{height:100%;width:100%;overflow:hidden;
   </div>
 </div>
 
+<!-- ═══ BAN PICKER ═══ -->
+<div class="sub-overlay" id="banPicker">
+  <div class="sub-box">
+    <h3>🚫 Заблокировать</h3>
+    <input class="ban-in" id="banReason" placeholder="Причина блокировки..." maxlength="100"/>
+    <div class="sub-acts">
+      <button class="sbtn sbtn-cancel" onclick="closeSub('banPicker')">Отмена</button>
+      <button class="sbtn sbtn-ok-red" onclick="confirmBan()">Заблокировать</button>
+    </div>
+  </div>
+</div>
+
 <script src="/socket.io/socket.io.js"></script>
 <script>
-// ── STATE ──
 const socket = io();
 let me = null, isAdmin = false, currentTab = 'login';
-let badgeTarget = null, linksTarget = null;
-let allAdminUsers = [];
+let badgeTarget = null, linksTarget = null, banTarget = null;
+let allAdminUsers = [], allUsers = [], currentDM = null;
 let atBottom = true;
 
-// ── UTILS ──
 const COLORS = ['c0','c1','c2','c3','c4','c5','c6','c7'];
 function avColor(n){let h=0;for(let i=0;i<n.length;i++)h=(h*31+n.charCodeAt(i))&0xffff;return COLORS[h%8]}
-function avLetter(n){return n.charAt(0).toUpperCase()}
+function avLetter(n){return (n||'?').charAt(0).toUpperCase()}
 function fmtTime(ts){return new Date(ts).toLocaleTimeString('ru',{hour:'2-digit',minute:'2-digit'})}
 function fmtDate(ts){return ts?new Date(ts).toLocaleDateString('ru',{day:'numeric',month:'long',year:'numeric'}):'—'}
 function badgeHtml(b){
   if(!b)return'';
-  const m={
-    developer:{icon:'👨‍💻',cls:'badge-developer',lbl:'Dev'},
-    tester:{icon:'🧪',cls:'badge-tester',lbl:'QA'},
-    support:{icon:'🛡️',cls:'badge-support',lbl:'Support'},
-  };
+  const m={developer:{icon:'👨‍💻',cls:'badge-developer',lbl:'Dev'},tester:{icon:'🧪',cls:'badge-tester',lbl:'QA'},support:{icon:'🛡️',cls:'badge-support',lbl:'Sup'}};
   const d=m[b];return d?\`<span class="badge \${d.cls}">\${d.icon} \${d.lbl}</span>\`:'';
 }
 function showToast(msg,ms=3000){
@@ -862,6 +924,10 @@ function ar(el){el.style.height='auto';el.style.height=Math.min(el.scrollHeight,
 // ── PAGE SWITCH ──
 function showPage(id){
   document.querySelectorAll('.page').forEach(p=>p.classList.remove('active'));
+  document.getElementById(id).classList.add('active');
+}
+function showView(id){
+  document.querySelectorAll('.view').forEach(v=>v.classList.remove('active'));
   document.getElementById(id).classList.add('active');
 }
 
@@ -888,46 +954,165 @@ function showAuthErr(msg){
   const btn=document.getElementById('authSubmitBtn');
   btn.disabled=false;btn.textContent=currentTab==='login'?'Войти':'Зарегистрироваться';
 }
-
 socket.on('authError',({message})=>showAuthErr(message));
 socket.on('authSuccess',data=>{
   me=data;isAdmin=data.isAdmin;
-  if(isAdmin)document.getElementById('adminBtn').classList.add('show');
-  renderMeCard();
-  showPage('chatPage');
+  if(isAdmin)document.getElementById('navAdmin').style.display='flex';
+  showPage('appPage');
+  showView('contactsView');
+  setTopbarContacts();
+  socket.emit('getAllUsers');
 });
-socket.on('kicked',()=>{
-  showPage('authPage');
-  showAuthErr('Выполнен вход с другого устройства');
-});
-socket.on('banned',({reason})=>{
-  showToast('🚫 Вы заблокированы: '+(reason||'без причины'),6000);
-  setTimeout(()=>location.reload(),4000);
+socket.on('kicked',()=>{showPage('authPage');showAuthErr('Выполнен вход с другого устройства')});
+socket.on('banned',({reason})=>{showToast('🚫 Вы заблокированы: '+(reason||'без причины'),6000);setTimeout(()=>location.reload(),4000)});
+
+// ── TOPBAR ──
+function setTopbarContacts(){
+  document.getElementById('backBtn').style.display='none';
+  const icon=document.getElementById('topbarIcon');
+  icon.textContent='✈️';
+  icon.className='topbar-logo-icon';
+  document.getElementById('topbarName').textContent='RetroGram';
+  document.getElementById('topbarSub').textContent='';
+  document.getElementById('topbarSub').className='topbar-sub';
+  setNavActive('navChats');
+}
+function setTopbarChat(user){
+  document.getElementById('backBtn').style.display='flex';
+  const icon=document.getElementById('topbarIcon');
+  icon.textContent=avLetter(user.username);
+  icon.className=\`topbar-logo-icon \${avColor(user.username)}\`;
+  icon.style.fontSize='16px';
+  icon.style.fontWeight='700';
+  document.getElementById('topbarName').textContent=user.username;
+  const sub=document.getElementById('topbarSub');
+  if(user.online){sub.textContent='В сети';sub.className='topbar-sub on';}
+  else{sub.textContent='Не в сети';sub.className='topbar-sub';}
+}
+
+// ── NAV ──
+function setNavActive(id){
+  document.querySelectorAll('.nav-btn').forEach(b=>b.classList.remove('active'));
+  const el=document.getElementById(id);
+  if(el)el.classList.add('active');
+}
+function navGo(tab){
+  if(tab==='chats'){goContacts();}
+}
+
+// ── CONTACTS ──
+function goContacts(){
+  currentDM=null;
+  showView('contactsView');
+  setTopbarContacts();
+  document.getElementById('contactsSearch').value='';
+  renderContacts(allUsers);
+}
+
+socket.on('allUsers',list=>{
+  allUsers=list;
+  if(!currentDM){
+    renderContacts(list);
+  } else {
+    // Update topbar if partner went online/offline
+    const partner=list.find(u=>u.username===currentDM);
+    if(partner)setTopbarChat(partner);
+  }
 });
 
-// ── MESSAGES ──
+function filterContacts(){
+  const q=document.getElementById('contactsSearch').value.toLowerCase().trim();
+  const filtered=allUsers.filter(u=>u.username!==me?.username&&u.username.toLowerCase().includes(q));
+  renderContacts(filtered.length||q?filtered:allUsers);
+}
+
+function renderContacts(list){
+  const cl=document.getElementById('contactsList');
+  const filtered=list.filter(u=>u.username!==me?.username);
+  const cnt=document.getElementById('contactsCount');
+  const q=document.getElementById('contactsSearch').value.trim();
+  if(!filtered.length){
+    cl.innerHTML=\`<div class="contacts-empty"><div class="ei">\${q?'🔍':'👥'}</div><p>\${q?'Пользователи не найдены':'Зарегистрированных пользователей пока нет'}</p></div>\`;
+    cnt.textContent='';
+    return;
+  }
+  const online=filtered.filter(u=>u.online);
+  const offline=filtered.filter(u=>!u.online);
+  const sorted=[...online,...offline];
+  cnt.textContent=\`\${sorted.length} \${sorted.length===1?'пользователь':sorted.length<5?'пользователя':'пользователей'} · \${online.length} в сети\`;
+  cl.innerHTML='';
+  sorted.forEach(u=>{
+    const d=document.createElement('div');d.className='contact-item';
+    d.onclick=()=>openDM(u.username);
+    d.innerHTML=\`
+      <div class="ci-av \${avColor(u.username)}" style="width:46px;height:46px;border-radius:50%;font-size:18px">
+        \${avLetter(u.username)}
+        \${u.online?'<span class="av-dot-sm"></span>':''}
+      </div>
+      <div class="ci-info">
+        <div class="ci-name">
+          \${u.username}
+          \${u.badge?badgeHtml(u.badge):''}
+        </div>
+        <div class="ci-meta">
+          \${u.online?'<span style="color:var(--green)">В сети</span>':'<span>Не в сети</span>'}
+          \${u.links>0?'<span style="color:var(--gold)">💰 '+u.links+' Links</span>':''}
+        </div>
+      </div>
+      <span class="ci-arrow">›</span>\`;
+    cl.appendChild(d);
+  });
+}
+
+// ── DM CHAT ──
+function openDM(username){
+  currentDM=username;
+  showView('chatView');
+  setNavActive('');
+  const user=allUsers.find(u=>u.username===username)||{username,online:false};
+  setTopbarChat(user);
+  document.getElementById('msgs').innerHTML=\`<div class="chat-empty"><div class="ce-icon">⏳</div><h3>Загрузка...</h3></div>\`;
+  socket.emit('openDM',{username});
+  document.getElementById('msgInput').focus();
+}
+
+socket.on('dmHistory',({with:partner,messages:msgs})=>{
+  if(partner!==currentDM)return;
+  const wrap=document.getElementById('msgs');
+  wrap.innerHTML='';
+  if(!msgs.length){
+    wrap.innerHTML=\`<div class="chat-empty"><div class="ce-icon">💬</div><h3>Начните общение</h3><p>Напишите первое сообщение \${partner}</p></div>\`;
+    return;
+  }
+  msgs.forEach(m=>renderMsg(m));
+  scrollBot();
+});
+
+socket.on('dmMessage',msg=>{
+  if(msg.from!==currentDM&&msg.to!==currentDM){
+    // Message from someone else - could show notification
+    if(msg.from!==me?.username)showToast(\`💬 \${msg.from}: \${msg.text.slice(0,40)}\`);
+    return;
+  }
+  clearChatEmpty();
+  renderMsg(msg);
+  if(atBottom)scrollBot();
+  else document.getElementById('scrollBtn').classList.add('show');
+});
+
+function clearChatEmpty(){const w=document.querySelector('#msgs .chat-empty');if(w)w.remove()}
+
 function renderMsg(msg){
   const wrap=document.getElementById('msgs');
-  if(msg.type==='system'){
-    const d=document.createElement('div');d.className='sys-msg';
-    d.innerHTML=\`<span>\${msg.text}</span>\`;
-    wrap.appendChild(d);return;
-  }
-  const own=me&&msg.username===me.username;
-  // avatar
+  const own=me&&msg.from===me.username;
   const av=document.createElement('div');
-  av.className=\`msg-av \${avColor(msg.username)}\`;
-  av.textContent=avLetter(msg.username);
-  av.onclick=()=>openProfile(msg.username);
-  // header
+  av.className=\`msg-av \${avColor(msg.from)}\`;
+  av.style.cssText='width:34px;height:34px;border-radius:50%;font-size:13px';
+  av.textContent=avLetter(msg.from);
   const head=document.createElement('div');head.className='msg-head';
-  const nm=document.createElement('span');nm.className='msg-uname';
-  nm.textContent=msg.username;nm.onclick=()=>openProfile(msg.username);
   const tm=document.createElement('span');tm.className='msg-time';tm.textContent=fmtTime(msg.timestamp);
-  if(own){head.appendChild(tm);if(msg.badge)head.insertAdjacentHTML('afterbegin',badgeHtml(msg.badge));head.appendChild(nm)}
-  else{head.appendChild(nm);if(msg.badge)head.insertAdjacentHTML('beforeend',badgeHtml(msg.badge));head.appendChild(tm);}
-  if(msg.links>0){const l=document.createElement('span');l.className='msg-links-tag';l.textContent='💰'+msg.links;head.appendChild(l)}
-  // bubble
+  if(msg.badge){if(own)head.appendChild(badgeEl(msg.badge));else head.insertAdjacentHTML('beforeend',badgeHtml(msg.badge));}
+  head.appendChild(tm);
   const bbl=document.createElement('div');bbl.className='bubble';bbl.textContent=msg.text;
   const body=document.createElement('div');body.className='msg-body';
   body.appendChild(head);body.appendChild(bbl);
@@ -935,29 +1120,7 @@ function renderMsg(msg){
   if(!own)row.appendChild(av);row.appendChild(body);if(own)row.appendChild(av);
   wrap.appendChild(row);
 }
-
-function clearWelcome(){const w=document.querySelector('.welcome-msg');if(w)w.remove()}
-
-socket.on('messageHistory',msgs=>{
-  const wrap=document.getElementById('msgs');
-  wrap.innerHTML='';
-  if(!msgs.length){
-    wrap.innerHTML='<div class="welcome-msg"><div class="welcome-icon">✈️</div><h3>Начните общение!</h3><p>Напишите первое сообщение</p></div>';
-    return;
-  }
-  msgs.forEach(m=>renderMsg(m));
-  scrollBot();
-});
-socket.on('message',msg=>{
-  clearWelcome();renderMsg(msg);
-  if(atBottom)scrollBot();
-  else document.getElementById('scrollBtn').classList.add('show');
-});
-socket.on('systemMessage',msg=>{clearWelcome();renderMsg(msg);if(atBottom)scrollBot()});
-socket.on('chatCleared',()=>{
-  document.getElementById('msgs').innerHTML=
-    '<div class="welcome-msg"><div class="welcome-icon">🗑️</div><h3>Чат очищен</h3><p>Начните заново</p></div>';
-});
+function badgeEl(b){const s=document.createElement('span');s.innerHTML=badgeHtml(b);return s.firstChild||s}
 
 // ── SCROLL ──
 const msgsWrap=document.getElementById('msgsWrap');
@@ -968,39 +1131,6 @@ msgsWrap.addEventListener('scroll',()=>{
 });
 function scrollBot(){msgsWrap.scrollTop=msgsWrap.scrollHeight;atBottom=true;document.getElementById('scrollBtn').classList.remove('show')}
 
-// ── USERS ──
-socket.on('userList',users=>{
-  document.getElementById('onlineCount').textContent=users.length;
-  document.getElementById('topSub').textContent=users.length===1?'1 в сети':users.length+' в сети';
-  const ul=document.getElementById('userList');ul.innerHTML='';
-  users.forEach(u=>{
-    const isMe=me&&u.username===me.username;
-    const d=document.createElement('div');d.className='user-item';
-    d.onclick=()=>{openProfile(u.username);closeSidebar()};
-    d.innerHTML=\`
-      <div class="av \${avColor(u.username)}">\${avLetter(u.username)}<span class="av-dot"></span></div>
-      <div class="user-info">
-        <div class="uname-row">
-          <span class="uname">\${u.username}</span>
-          \${isMe?'<span class="me-tag">Вы</span>':''}
-          \${u.badge?badgeHtml(u.badge):''}
-        </div>
-        \${u.links>0?'<div class="u-links">💰 '+u.links+' Links</div>':''}
-      </div>\`;
-    ul.appendChild(d);
-  });
-  if(me){const u2=users.find(u=>u.username===me.username);if(u2){me.links=u2.links;me.badge=u2.badge;renderMeCard()}}
-});
-function renderMeCard(){
-  if(!me)return;
-  document.getElementById('meCard').innerHTML=\`
-    <div class="av sm \${avColor(me.username)}">\${avLetter(me.username)}</div>
-    <div class="me-info">
-      <div class="me-name">\${me.username}\${me.badge?badgeHtml(me.badge):''}</div>
-      \${me.links>0?'<div class="me-links">💰 '+me.links+' Links</div>':''}
-    </div>\`;
-}
-
 // ── TYPING ──
 let typTimeout=null;
 const inp=document.getElementById('msgInput');
@@ -1008,36 +1138,26 @@ inp.addEventListener('input',()=>{
   ar(inp);
   const l=inp.value.length;
   const cc=document.getElementById('charCount');cc.textContent=500-l;cc.className='char-count'+(l>450?' warn':'');
-  socket.emit('typing',true);clearTimeout(typTimeout);typTimeout=setTimeout(()=>socket.emit('typing',false),2000);
+  if(currentDM){socket.emit('dmTyping',{to:currentDM,isTyping:true});clearTimeout(typTimeout);typTimeout=setTimeout(()=>socket.emit('dmTyping',{to:currentDM,isTyping:false}),2000);}
 });
 inp.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendMsg()}});
-socket.on('typingUpdate',list=>{
+socket.on('dmTypingUpdate',({from,isTyping})=>{
+  if(from!==currentDM)return;
   const bar=document.getElementById('typingBar');
-  const others=list.filter(u=>u!==me?.username);
-  if(!others.length){bar.innerHTML='';return}
-  const names=others.slice(0,3).join(', ')+(others.length>3?' и др.':'');
-  bar.innerHTML=\`<div class="tdots"><span></span><span></span><span></span></div><span>\${names} \${others.length===1?'печатает':'печатают'}...</span>\`;
+  if(!isTyping){bar.innerHTML='';return}
+  bar.innerHTML=\`<div class="tdots"><span></span><span></span><span></span></div><span>\${from} печатает...</span>\`;
 });
 
 // ── SEND ──
 function sendMsg(){
+  if(!currentDM)return;
   const t=inp.value.trim();if(!t)return;
-  socket.emit('sendMessage',{text:t});
+  socket.emit('sendDM',{to:currentDM,text:t});
   inp.value='';inp.style.height='auto';
   document.getElementById('charCount').textContent='500';
-  socket.emit('typing',false);clearTimeout(typTimeout);
+  socket.emit('dmTyping',{to:currentDM,isTyping:false});clearTimeout(typTimeout);
 }
 socket.on('rateLimit',()=>showToast('⚠️ Подождите, слишком много сообщений!'));
-
-// ── SIDEBAR ──
-function toggleSidebar(){
-  document.getElementById('sidebar').classList.toggle('open');
-  document.getElementById('sidebarOv').classList.toggle('open');
-}
-function closeSidebar(){
-  document.getElementById('sidebar').classList.remove('open');
-  document.getElementById('sidebarOv').classList.remove('open');
-}
 
 // ── OVERLAYS ──
 function openOverlay(id){document.getElementById(id).classList.add('show')}
@@ -1046,15 +1166,17 @@ document.querySelectorAll('.overlay').forEach(o=>o.addEventListener('click',e=>{
 
 // ── PROFILE ──
 function openProfile(username){
+  if(!username)return;
   document.getElementById('profileBd').innerHTML='<div style="text-align:center;padding:30px;color:var(--text3)">Загрузка...</div>';
   openOverlay('profileOverlay');
   socket.emit('getProfile',{username});
 }
 socket.on('profileData',data=>{
   if(!data){document.getElementById('profileBd').innerHTML='<p style="color:var(--text3)">Пользователь не найден</p>';return}
+  const isMe=me&&data.username===me.username;
   document.getElementById('profileBd').innerHTML=\`
     <div class="prof-top">
-      <div class="prof-av \${avColor(data.username)}">\${avLetter(data.username)}</div>
+      <div class="prof-av \${avColor(data.username)}" style="width:70px;height:70px;font-size:28px;border-radius:50%">\${avLetter(data.username)}</div>
       <div class="prof-info">
         <h2>\${data.username}\${data.badge?badgeHtml(data.badge):''}</h2>
         \${data.online
@@ -1066,43 +1188,46 @@ socket.on('profileData',data=>{
     <div class="stat-grid">
       <div class="stat-box"><div class="stat-val">\${data.links||0}</div><div class="stat-lbl">💰 Links</div></div>
       <div class="stat-box"><div class="stat-val" style="font-size:13px">\${fmtDate(data.registered)}</div><div class="stat-lbl">📅 Регистрация</div></div>
-    </div>\`;
+    </div>
+    \${!isMe?'<div style="margin-top:14px"><button onclick="closeOverlay(\'profileOverlay\');openDM(\''+data.username+'\');" style="width:100%;padding:12px;border-radius:12px;border:none;background:linear-gradient(135deg,var(--accent),var(--accent2));color:#fff;font-size:14px;font-weight:600;cursor:pointer">💬 Написать сообщение</button></div>':''}
+  \`;
 });
 
 // ── SETTINGS ──
 function openSettings(){
   if(!me)return;
+  const u=allUsers.find(u=>u.username===me.username)||me;
   document.getElementById('settingsBd').innerHTML=\`
     <div class="me-preview">
-      <div class="av \${avColor(me.username)}">\${avLetter(me.username)}</div>
+      <div class="av \${avColor(me.username)}" style="width:46px;height:46px;border-radius:50%;font-size:18px;flex-shrink:0">\${avLetter(me.username)}</div>
       <div class="me-info">
-        <div class="me-name" style="font-size:15px">\${me.username}\${me.badge?badgeHtml(me.badge):''}</div>
-        <div style="font-size:13px;color:var(--text2);margin-top:3px">\${me.links>0?'💰 '+me.links+' Links':'0 Links'}</div>
+        <div class="me-name">\${me.username}\${(u.badge||me.badge)?badgeHtml(u.badge||me.badge):''}</div>
+        <div class="me-links">💰 \${u.links||me.links||0} Links</div>
       </div>
     </div>
     <div class="settings-section">
       <h4>Аккаунт</h4>
       <div class="sett-item" onclick="openProfile(me.username);closeOverlay('settingsOverlay')">
         <div class="sett-icon">👤</div>
-        <div class="sett-text"><span>Мой профиль</span><small>Посмотреть свой профиль</small></div>
+        <div class="sett-text"><span>Мой профиль</span><small>Посмотреть публичный профиль</small></div>
         <div class="sett-val">›</div>
       </div>
       <div class="sett-item">
         <div class="sett-icon">💰</div>
-        <div class="sett-text"><span>Links</span><small>Валюта RetroGram</small></div>
-        <div class="sett-val" style="color:var(--gold)">\${me.links||0}</div>
+        <div class="sett-text"><span>Links</span><small>Виртуальная валюта</small></div>
+        <div class="sett-val" style="color:var(--gold)">\${u.links||me.links||0}</div>
       </div>
       <div class="sett-item">
         <div class="sett-icon">🏅</div>
         <div class="sett-text"><span>Значок</span><small>Ваш статус</small></div>
-        <div class="sett-val">\${me.badge||'Нет'}</div>
+        <div class="sett-val">\${(u.badge||me.badge)||'Нет'}</div>
       </div>
     </div>
     <div class="settings-section">
-      <h4>О приложении</h4>
+      <h4>Приложение</h4>
       <div class="sett-item">
         <div class="sett-icon">✈️</div>
-        <div class="sett-text"><span>RetroGram</span><small>Версия 1.0.0</small></div>
+        <div class="sett-text"><span>RetroGram</span><small>Версия 2.0.0</small></div>
       </div>
       <div class="sett-item">
         <div class="sett-icon">🔒</div>
@@ -1120,32 +1245,58 @@ function openAdmin(){
   socket.emit('admin_getUsers');
   openOverlay('adminOverlay');
 }
-socket.on('adminUserList',list=>{allAdminUsers=list;renderAdminList(list)});
+socket.on('adminUserList',list=>{
+  allAdminUsers=list;
+  renderAdminStats(list);
+  filterAdminUsers();
+});
+function renderAdminStats(list){
+  const total=list.length;
+  const online=list.filter(u=>u.online).length;
+  const banned=list.filter(u=>u.banned).length;
+  document.getElementById('adminStats').innerHTML=\`
+    <div class="admin-stat"><div class="admin-stat-val">\${total}</div><div class="admin-stat-lbl">Всего</div></div>
+    <div class="admin-stat"><div class="admin-stat-val green">\${online}</div><div class="admin-stat-lbl">В сети</div></div>
+    <div class="admin-stat"><div class="admin-stat-val red">\${banned}</div><div class="admin-stat-lbl">Забанено</div></div>\`;
+}
 function filterAdminUsers(){
-  const q=document.getElementById('adminSearch').value.toLowerCase();
+  const q=(document.getElementById('adminSearch')?.value||'').toLowerCase();
   renderAdminList(allAdminUsers.filter(u=>u.username.toLowerCase().includes(q)));
 }
 function renderAdminList(list){
   const ul=document.getElementById('adminList');ul.innerHTML='';
   if(!list.length){ul.innerHTML='<div class="admin-empty">Пользователи не найдены</div>';return}
-  list.forEach(u=>{
+  // Sort: online first, then banned, then rest
+  const sorted=[...list].sort((a,b)=>{
+    if(a.online&&!b.online)return-1;if(!a.online&&b.online)return 1;
+    if(a.banned&&!b.banned)return 1;if(!a.banned&&b.banned)return-1;
+    return a.username.localeCompare(b.username);
+  });
+  sorted.forEach(u=>{
     const d=document.createElement('div');d.className='admin-card';
+    const isAdminUser=u.username===me?.username;
     const banBtn=u.banned
       ?\`<button class="abtn abtn-unban" onclick="adminAction('admin_unban','\${u.username}')">✅ Разбанить</button>\`
-      :\`<button class="abtn abtn-ban" onclick="promptBan('\${u.username}')">🚫 Забанить</button>\`;
+      :(!isAdminUser?\`<button class="abtn abtn-ban" onclick="openBanPicker('\${u.username}')">🚫 Забанить</button>\`:'');
     d.innerHTML=\`
       <div class="admin-card-top">
-        <div class="av sm \${avColor(u.username)}">\${avLetter(u.username)}</div>
-        <div style="flex:1">
-          <div class="admin-uname">\${u.username}\${u.badge?badgeHtml(u.badge):''}
-            \${u.online?'<span class="tag-online">В сети</span>':''}
-            \${u.banned?'<span class="tag-banned">Забанен</span>':''}
+        <div class="av \${avColor(u.username)}" style="width:38px;height:38px;border-radius:50%;font-size:15px;flex-shrink:0">\${avLetter(u.username)}</div>
+        <div style="flex:1;min-width:0">
+          <div class="admin-uname">
+            \${u.username}
+            \${isAdminUser?'<span class="badge badge-developer">Admin</span>':''}
+            \${u.badge&&!isAdminUser?badgeHtml(u.badge):''}
           </div>
-          <div class="admin-meta">Links: \${u.links||0}\${u.banned?' · '+u.banReason:''}</div>
+          <div class="admin-tags">
+            \${u.online?'<span class="tag tag-online">В сети</span>':'<span style="font-size:10px;color:var(--text3)">Не в сети</span>'}
+            \${u.banned?'<span class="tag tag-banned">Забанен</span>':''}
+          </div>
+          <div class="admin-meta">💰 \${u.links||0} Links\${u.banned&&u.banReason?' · '+u.banReason:''}</div>
         </div>
       </div>
       <div class="admin-acts">
-        <button class="abtn abtn-badge" onclick="openBadgePicker('\${u.username}')">🏅 Значок</button>
+        <button class="abtn abtn-profile" onclick="openProfile('\${u.username}')">👤 Профиль</button>
+        \${!isAdminUser?\`<button class="abtn abtn-badge" onclick="openBadgePicker('\${u.username}')">🏅 Значок</button>\`:''}
         <button class="abtn abtn-links" onclick="openLinksPicker('\${u.username}')">💰 Links</button>
         \${banBtn}
       </div>\`;
@@ -1153,13 +1304,7 @@ function renderAdminList(list){
   });
 }
 function adminAction(ev,username,extra){
-  const data={username,...(extra||{})};
-  socket.emit(ev,data);
-}
-function promptBan(username){
-  const reason=prompt('Причина бана для '+username+':');
-  if(reason===null)return;
-  socket.emit('admin_ban',{username,reason:reason||'нарушение правил'});
+  socket.emit(ev,{username,...(extra||{})});
 }
 socket.on('adminMsg',({ok,text})=>{
   const el=document.getElementById('adminNotice');
@@ -1169,8 +1314,8 @@ socket.on('adminMsg',({ok,text})=>{
   clearTimeout(el._to);el._to=setTimeout(()=>el.style.display='none',3500);
   socket.emit('admin_getUsers');
 });
-function adminClearChat(){
-  if(confirm('Очистить весь чат? Это нельзя отменить.'))socket.emit('admin_clearChat');
+function adminClearAllDMs(){
+  if(confirm('Очистить ВСЕ личные переписки? Это нельзя отменить.'))socket.emit('admin_clearDMs',{username:''});
 }
 
 // ── BADGE PICKER ──
@@ -1191,12 +1336,23 @@ function confirmLinks(){
 }
 document.getElementById('linksVal').addEventListener('keydown',e=>{if(e.key==='Enter')confirmLinks()});
 
+// ── BAN PICKER ──
+function openBanPicker(username){banTarget=username;document.getElementById('banReason').value='';openSub('banPicker')}
+function confirmBan(){
+  if(!banTarget)return;
+  const reason=document.getElementById('banReason').value.trim()||'нарушение правил';
+  socket.emit('admin_ban',{username:banTarget,reason});
+  closeSub('banPicker');banTarget=null;
+}
+document.getElementById('banReason').addEventListener('keydown',e=>{if(e.key==='Enter')confirmBan()});
+
 function openSub(id){document.getElementById(id).classList.add('show')}
 function closeSub(id){document.getElementById(id).classList.remove('show')}
 document.querySelectorAll('.sub-overlay').forEach(s=>s.addEventListener('click',e=>{if(e.target===s)s.classList.remove('show')}));
 document.addEventListener('keydown',e=>{
   if(e.key==='Escape'){
-    document.querySelectorAll('.overlay.show,.sub-overlay.show').forEach(m=>m.classList.remove('show'));
+    document.querySelectorAll('.sub-overlay.show').forEach(m=>m.classList.remove('show'));
+    document.querySelectorAll('.overlay.show').forEach(m=>m.classList.remove('show'));
   }
 });
 
@@ -1210,7 +1366,6 @@ app.get('/', (req, res) => res.send(HTML));
 app.get('/favicon.ico', (req, res) => res.status(204).end());
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`✈️  RetroGram запущен на порту ${PORT}`);
+  console.log(`✈️  RetroGram v2 запущен на порту ${PORT}`);
   console.log(`👑 Администратор: ${ADMIN_USERNAME}`);
-  console.log(`   Смена имени: ADMIN_USERNAME=ИмяАдмина node server.js`);
 });

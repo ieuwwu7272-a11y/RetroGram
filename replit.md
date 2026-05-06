@@ -1,5 +1,5 @@
 # RetroGram
-A real-time mini-Telegram messenger with glassmorphism dark UI, admin panel, badges, and virtual currency (Links).
+A private DM messenger with glassmorphism dark UI, admin panel, badges, and virtual currency (Links). No group chat — find a user and start a private conversation.
 
 ## Run & Operate
 - **Start:** `node server.js`
@@ -19,22 +19,24 @@ A real-time mini-Telegram messenger with glassmorphism dark UI, admin panel, bad
 - Frontend is embedded as a template literal string in server.js so the entire app is one copyable file
 - Passwords hashed with SHA-256 + static salt (no bcrypt to keep zero-dependency friction)
 - Admin access checked server-side by matching socket's username to `ADMIN_USERNAME`
-- Messages capped at 200 in-memory; rate limit: 5 msgs / 3 sec per socket
+- Private messages stored in-memory: `privateMessages[key]` where key = sorted usernames joined with `:`
+- No group chat — all messaging is private DM only
 
 ## Product
 - Register / Login with username + password (Telegram-style UI)
-- Real-time group chat via Socket.io WebSocket
-- Online users sidebar, typing indicators, auto-scroll
-- System notifications for join/leave events
-- Profile viewer (badge, Links balance, registration date, online status)
-- Settings panel showing account info
-- Admin panel: assign badges (Developer/Tester/Support), set Links currency, ban/unban users, clear chat
+- After login: contacts screen — search any registered user and open a private DM
+- Private real-time DMs via Socket.io (per-user message history, typing indicators)
+- Bottom navigation bar: Чаты | Профиль | Настройки | 👑 Панель (admin only)
+- Profile viewer (badge, Links balance, registration date, online status) with "Написать" button
+- Admin panel: stats (total/online/banned), search by username, assign badges, set Links, ban/unban
 
 ## User preferences
 - All UI text in Russian
 - Single-file deployment (everything in server.js)
+- Bottom navbar instead of sidebar
 
 ## Gotchas
 - Data resets on server restart (in-memory only)
 - Admin username must be registered as a normal user first, then has admin access automatically
 - Change `ADMIN_USERNAME` env var before first run if you want a custom admin name
+- DMs are delivered in real-time only if recipient is online; history is always stored
