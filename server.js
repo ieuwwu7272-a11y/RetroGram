@@ -901,7 +901,7 @@ html,body{height:100%;width:100%;overflow:hidden;
 const socket = io();
 let me = null, isAdmin = false, currentTab = 'login';
 let badgeTarget = null, linksTarget = null, banTarget = null;
-let allAdminUsers = [], allUsers = [], currentDM = null;
+let allAdminUsers = [], allUsers = [], currentDM = null, currentProfileUser = null;
 let atBottom = true;
 
 const COLORS = ['c0','c1','c2','c3','c4','c5','c6','c7'];
@@ -1167,9 +1167,15 @@ document.querySelectorAll('.overlay').forEach(o=>o.addEventListener('click',e=>{
 // ── PROFILE ──
 function openProfile(username){
   if(!username)return;
+  currentProfileUser=username;
   document.getElementById('profileBd').innerHTML='<div style="text-align:center;padding:30px;color:var(--text3)">Загрузка...</div>';
   openOverlay('profileOverlay');
   socket.emit('getProfile',{username});
+}
+function startDMFromProfile(){
+  if(!currentProfileUser)return;
+  closeOverlay('profileOverlay');
+  openDM(currentProfileUser);
 }
 socket.on('profileData',data=>{
   if(!data){document.getElementById('profileBd').innerHTML='<p style="color:var(--text3)">Пользователь не найден</p>';return}
@@ -1189,7 +1195,7 @@ socket.on('profileData',data=>{
       <div class="stat-box"><div class="stat-val">\${data.links||0}</div><div class="stat-lbl">💰 Links</div></div>
       <div class="stat-box"><div class="stat-val" style="font-size:13px">\${fmtDate(data.registered)}</div><div class="stat-lbl">📅 Регистрация</div></div>
     </div>
-    \${!isMe?'<div style="margin-top:14px"><button onclick="closeOverlay(\'profileOverlay\');openDM(\''+data.username+'\');" style="width:100%;padding:12px;border-radius:12px;border:none;background:linear-gradient(135deg,var(--accent),var(--accent2));color:#fff;font-size:14px;font-weight:600;cursor:pointer">💬 Написать сообщение</button></div>':''}
+    \${!isMe?'<div style="margin-top:14px"><button onclick="startDMFromProfile()" style="width:100%;padding:12px;border-radius:12px;border:none;background:linear-gradient(135deg,var(--accent),var(--accent2));color:#fff;font-size:14px;font-weight:600;cursor:pointer">💬 Написать сообщение</button></div>':''}
   \`;
 });
 
