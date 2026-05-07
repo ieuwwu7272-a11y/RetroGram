@@ -379,10 +379,15 @@ html,body{height:100%;width:100%;overflow:hidden;
 .auth-logo{text-align:center;margin-bottom:28px}
 .auth-logo-icon{
   width:80px;height:80px;border-radius:50%;
-  background:linear-gradient(135deg,var(--accent),var(--purple));
   display:flex;align-items:center;justify-content:center;
   font-size:38px;margin:0 auto 14px;
-  box-shadow:0 0 40px rgba(42,171,238,0.35);
+  background:linear-gradient(135deg,var(--accent),var(--purple));
+  box-shadow:0 0 40px rgba(42,171,238,0.45),0 0 0 0 rgba(42,171,238,0.3);
+  animation:logoPulse 2.6s ease-in-out infinite;
+}
+@keyframes logoPulse{
+  0%,100%{box-shadow:0 0 40px rgba(42,171,238,0.45),0 0 0 0 rgba(42,171,238,0.3)}
+  50%{box-shadow:0 0 55px rgba(168,85,247,0.6),0 0 0 14px rgba(42,171,238,0)}
 }
 .auth-logo h1{font-size:26px;font-weight:700;letter-spacing:-.5px}
 .auth-logo p{font-size:13px;color:var(--text2);margin-top:5px}
@@ -586,6 +591,16 @@ html,body{height:100%;width:100%;overflow:hidden;
 }
 .send-btn:hover{transform:scale(1.06)}
 .send-btn:active{transform:scale(.93)}
+.gift-chat-btn{
+  width:42px;height:42px;border-radius:50%;flex-shrink:0;
+  background:rgba(255,215,0,0.08);border:1px solid rgba(255,215,0,0.2);
+  color:var(--gold);cursor:pointer;font-size:20px;
+  display:none;align-items:center;justify-content:center;
+  transition:.2s;
+}
+.gift-chat-btn.show{display:flex}
+.gift-chat-btn:hover{background:rgba(255,215,0,0.18);transform:scale(1.06)}
+.gift-chat-btn:active{transform:scale(.93)}
 .scroll-btn{
   position:absolute;bottom:130px;right:12px;
   width:36px;height:36px;border-radius:50%;
@@ -984,6 +999,7 @@ html,body{height:100%;width:100%;overflow:hidden;
       <button class="scroll-btn" id="scrollBtn" onclick="scrollBot()">↓</button>
       <div class="typing-bar" id="typingBar"></div>
       <div class="input-bar">
+        <button class="gift-chat-btn" id="giftChatBtn" onclick="openChatGiftPicker()" title="Отправить подарок">🎁</button>
         <div class="input-wrap">
           <textarea id="msgInput" placeholder="Сообщение..." rows="1" maxlength="500"></textarea>
           <span class="char-count" id="charCount">500</span>
@@ -1168,6 +1184,8 @@ let allAdminUsers = [], allUsers = [], currentDM = null, currentProfileUser = nu
 let atBottom = true;
 let giftCatalogLocal = [];
 let myLinks = 0, myPremium = false;
+let pendingCreds = null, autoLoggingIn = false;
+let giftFromChat = false;
 
 const COLORS = ['c0','c1','c2','c3','c4','c5','c6','c7'];
 function avColor(n){let h=0;for(let i=0;i<n.length;i++)h=(h*31+n.charCodeAt(i))&0xffff;return COLORS[h%8]}
@@ -1213,6 +1231,7 @@ function doAuth(e){
   if(!u||!p){showAuthErr('Заполните все поля');return}
   document.getElementById('authSubmitBtn').disabled=true;
   document.getElementById('authSubmitBtn').textContent='Загрузка...';
+  pendingCreds={u,p};
   socket.emit(currentTab,{username:u,password:p});
 }
 function showAuthErr(msg){
@@ -1220,9 +1239,14 @@ function showAuthErr(msg){
   const btn=document.getElementById('authSubmitBtn');
   btn.disabled=false;btn.textContent=currentTab==='login'?'Войти':'Зарегистрироваться';
 }
-socket.on('authError',({message})=>showAuthErr(message));
+socket.on('authError',({message})=>{
+  if(autoLoggingIn){localStorage.removeItem('rg_creds');autoLoggingIn=false;}
+  showAuthErr(message);
+});
 socket.on('authSuccess',data=>{
   me=data;isAdmin=data.isAdmin;myLinks=data.links||0;myPremium=data.premium||false;
+  if(pendingCreds){localStorage.setItem('rg_creds',JSON.stringify(pendingCreds));pendingCreds=null;}
+  autoLoggingIn=false;
   if(isAdmin)document.getElementById('navAdmin').style.display='flex';
   showPage('appPage');
   showView('contactsView');
@@ -1230,8 +1254,8 @@ socket.on('authSuccess',data=>{
   socket.emit('getAllUsers');
   socket.emit('getGiftCatalog');
 });
-socket.on('kicked',()=>{showPage('authPage');showAuthErr('Выполнен вход с другого устройства')});
-socket.on('banned',({reason})=>{showToast('🚫 Вы заблокированы: '+(reason||'без причины'),6000);setTimeout(()=>location.reload(),4000)});
+socket.on('kicked',()=>{localStorage.removeItem('rg_creds');showPage('authPage');showAuthErr('Выполнен вход с другого устройства')});
+socket.on('banned',({reason})=>{localStorage.removeItem('rg_creds');showToast('🚫 Вы заблокированы: '+(reason||'без причины'),6000);setTimeout(()=>location.reload(),4000)});
 
 // ── TOPBAR ──
 function setTopbarContacts(){
@@ -1289,6 +1313,7 @@ function goContacts(){
   showView('contactsView');
   setTopbarContacts();
   document.getElementById('contactsSearch').value='';
+  document.getElementById('giftChatBtn').classList.remove('show');
   renderContacts([]);
 }
 
@@ -1411,9 +1436,11 @@ function openDM(username){
   setNavActive('');
   if(username==='__fav__'){
     setTopbarChat({username:'__fav__'});
+    document.getElementById('giftChatBtn').classList.remove('show');
   } else {
     const user=allUsers.find(u=>u.username===username)||{username,online:false};
     setTopbarChat(user);
+    document.getElementById('giftChatBtn').classList.add('show');
   }
   document.getElementById('msgs').innerHTML=\`<div class="chat-empty"><div class="ce-icon">⏳</div><h3>Загрузка...</h3></div>\`;
   socket.emit('openDM',{username});
@@ -1617,10 +1644,18 @@ function renderGiftPicker(){
     list.appendChild(d);
   });
 }
+function openChatGiftPicker(){
+  if(!currentDM||currentDM==='__fav__')return;
+  giftTarget=currentDM;
+  giftFromChat=true;
+  renderGiftPicker();
+  openSub('giftPicker');
+}
 function confirmSendGift(giftId,giftName,price){
   if(!confirm(\`Отправить «\${giftName}» за \${price} Links?\`))return;
   closeSub('giftPicker');
-  closeOverlay('profileOverlay');
+  if(!giftFromChat)closeOverlay('profileOverlay');
+  giftFromChat=false;
   socket.emit('sendGift',{to:giftTarget,giftId});
 }
 socket.on('giftResult',({ok,text,links})=>{
@@ -1691,7 +1726,7 @@ function openSettings(){
 function buyPremium(){
   if(confirm('Купить Премиум за 100 Links?'))socket.emit('buyPremium');
 }
-function logout(){socket.disconnect();location.reload()}
+function logout(){localStorage.removeItem('rg_creds');socket.disconnect();location.reload()}
 
 // ── ADMIN ──
 let currentAdminTab='users';
@@ -1860,7 +1895,19 @@ document.addEventListener('keydown',e=>{
 });
 
 // ── INIT ──
-showPage('authPage');
+(function(){
+  const saved=JSON.parse(localStorage.getItem('rg_creds')||'null');
+  if(saved&&saved.u&&saved.p){
+    autoLoggingIn=true;
+    pendingCreds=saved;
+    showPage('authPage');
+    document.getElementById('authSubmitBtn').disabled=true;
+    document.getElementById('authSubmitBtn').textContent='Авто-вход...';
+    socket.emit('login',{username:saved.u,password:saved.p});
+  } else {
+    showPage('authPage');
+  }
+})();
 </script>
 </body>
 </html>`;
