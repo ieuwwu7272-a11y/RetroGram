@@ -108,9 +108,24 @@ io.on('connection', socket => {
 
   socket.on('login', ({ username, password }) => {
     const u = escapeHtml(String(username || '').trim()).slice(0, 32);
-    if (!users[u]) return socket.emit('authError', { message: 'Пользователь не найден' });
-    if (users[u].password !== hashPwd(String(password || ''))) return socket.emit('authError', { message: 'Неверный пароль' });
+    if (!users[u]) return socket.emit('authError', { message: 'Пользователь не найден', code: 'NOT_FOUND' });
+    if (users[u].banned) return socket.emit('authError', { message: `Вы заблокированы: ${users[u].banReason || 'без причины'}`, code: 'BANNED' });
+    if (users[u].password !== hashPwd(String(password || ''))) return socket.emit('authError', { message: 'Неверный пароль', code: 'WRONG_PASSWORD' });
     loginUser(socket, u);
+  });
+
+  socket.on('resetAccount', ({ username }) => {
+    const u = escapeHtml(String(username || '').trim()).slice(0, 32);
+    if (!users[u]) return socket.emit('authError', { message: 'Пользователь не найден', code: 'NOT_FOUND' });
+    delete users[u];
+    const favKey = getFavKey(u);
+    delete privateMessages[favKey];
+    Object.keys(privateMessages).forEach(k => {
+      if (k.includes(u)) delete privateMessages[k];
+    });
+    if (onlineUsers[socket.id] === u) delete onlineUsers[socket.id];
+    broadcastUsers();
+    socket.emit('accountReset');
   });
 
   socket.on('getAllUsers', () => {
@@ -421,6 +436,18 @@ html,body{height:100%;width:100%;overflow:hidden;
   border-radius:10px;padding:10px 14px;
   font-size:13px;color:var(--red);margin-top:12px;display:none;
 }
+.reset-dialog{
+  display:none;margin-top:14px;
+  background:rgba(255,165,0,0.08);border:1px solid rgba(255,165,0,0.35);
+  border-radius:12px;padding:14px 16px;
+}
+.reset-dialog.show{display:block}
+.reset-dialog p{font-size:14px;color:#ffb347;margin-bottom:12px;font-weight:500}
+.reset-dialog-btns{display:flex;gap:10px}
+.reset-yes{flex:1;padding:9px;border:none;border-radius:9px;font-size:13px;font-weight:600;cursor:pointer;background:rgba(255,71,87,0.85);color:#fff;transition:opacity .2s}
+.reset-yes:hover{opacity:.85}
+.reset-no{flex:1;padding:9px;border:1px solid rgba(255,255,255,0.15);border-radius:9px;font-size:13px;font-weight:500;cursor:pointer;background:rgba(255,255,255,0.05);color:var(--text2);transition:opacity .2s}
+.reset-no:hover{opacity:.75}
 
 /* ── APP PAGE ── */
 #appPage{position:relative}
@@ -955,6 +982,13 @@ html,body{height:100%;width:100%;overflow:hidden;
       <button class="auth-btn" id="authSubmitBtn" type="submit">Войти</button>
     </form>
     <div class="auth-error" id="authError"></div>
+    <div class="reset-dialog" id="resetDialog">
+      <p>🔑 Хотите сбросить аккаунт?<br><span style="font-size:12px;font-weight:400;color:var(--text2)">Аккаунт будет удалён — можно создать новый</span></p>
+      <div class="reset-dialog-btns">
+        <button class="reset-yes" onclick="confirmReset()">Да, сбросить</button>
+        <button class="reset-no" onclick="cancelReset()">Нет</button>
+      </div>
+    </div>
   </div>
 </div>
 
@@ -1184,7 +1218,7 @@ let allAdminUsers = [], allUsers = [], currentDM = null, currentProfileUser = nu
 let atBottom = true;
 let giftCatalogLocal = [];
 let myLinks = 0, myPremium = false;
-let pendingCreds = null, autoLoggingIn = false;
+let pendingCreds = null, autoLoggingIn = false, loginFailCount = 0, resetUsername = null;
 let giftFromChat = false;
 
 const COLORS = ['c0','c1','c2','c3','c4','c5','c6','c7'];
@@ -1222,15 +1256,21 @@ function switchTab(tab){
     b.classList.toggle('active',(tab==='login'&&i===0)||(tab==='register'&&i===1));
   });
   document.getElementById('authSubmitBtn').textContent=tab==='login'?'Войти':'Зарегистрироваться';
+  document.getElementById('authSubmitBtn').disabled=false;
   document.getElementById('authError').style.display='none';
+  if(typeof hideResetDialog==='function')hideResetDialog();
+  if(tab!=='login'){loginFailCount=0;resetUsername=null;}
 }
 function doAuth(e){
   if(e)e.preventDefault();
   const u=document.getElementById('authUser').value.trim();
   const p=document.getElementById('authPass').value;
   if(!u||!p){showAuthErr('Заполните все поля');return}
-  document.getElementById('authSubmitBtn').disabled=true;
-  document.getElementById('authSubmitBtn').textContent='Загрузка...';
+  hideResetDialog();
+  document.getElementById('authError').style.display='none';
+  const btn=document.getElementById('authSubmitBtn');
+  btn.disabled=true;btn.textContent='Загрузка...';
+  pendingCreds=null;
   pendingCreds={u,p};
   socket.emit(currentTab,{username:u,password:p});
 }
@@ -1239,12 +1279,56 @@ function showAuthErr(msg){
   const btn=document.getElementById('authSubmitBtn');
   btn.disabled=false;btn.textContent=currentTab==='login'?'Войти':'Зарегистрироваться';
 }
-socket.on('authError',({message})=>{
-  if(autoLoggingIn){localStorage.removeItem('rg_creds');autoLoggingIn=false;}
+function hideResetDialog(){
+  document.getElementById('resetDialog').classList.remove('show');
+}
+function cancelReset(){
+  loginFailCount=0;resetUsername=null;
+  hideResetDialog();
+}
+function confirmReset(){
+  if(!resetUsername)return;
+  hideResetDialog();
+  document.getElementById('authError').style.display='none';
+  socket.emit('resetAccount',{username:resetUsername});
+}
+socket.on('accountReset',()=>{
+  loginFailCount=0;resetUsername=null;
+  localStorage.removeItem('rg_creds');
+  pendingCreds=null;
+  document.getElementById('authUser').value='';
+  document.getElementById('authPass').value='';
+  hideResetDialog();
+  switchTab('register');
+  showAuthErr('Аккаунт удалён — создайте новый');
+  const e=document.getElementById('authError');
+  e.style.background='rgba(42,171,238,0.1)';e.style.borderColor='rgba(42,171,238,0.3)';e.style.color='var(--accent)';
+});
+socket.on('authError',({message,code})=>{
+  if(autoLoggingIn){
+    localStorage.removeItem('rg_creds');
+    autoLoggingIn=false;
+    pendingCreds=null;
+    const btn=document.getElementById('authSubmitBtn');
+    btn.disabled=false;btn.textContent='Войти';
+  }
+  if(code==='WRONG_PASSWORD'&&currentTab==='login'){
+    loginFailCount++;
+    if(loginFailCount>=3){
+      const u=document.getElementById('authUser').value.trim();
+      resetUsername=u||null;
+      document.getElementById('resetDialog').classList.add('show');
+    }
+  } else if(code!=='WRONG_PASSWORD'){
+    loginFailCount=0;
+    hideResetDialog();
+  }
   showAuthErr(message);
 });
 socket.on('authSuccess',data=>{
   me=data;isAdmin=data.isAdmin;myLinks=data.links||0;myPremium=data.premium||false;
+  loginFailCount=0;resetUsername=null;
+  hideResetDialog();
   if(pendingCreds){localStorage.setItem('rg_creds',JSON.stringify(pendingCreds));pendingCreds=null;}
   autoLoggingIn=false;
   if(isAdmin)document.getElementById('navAdmin').style.display='flex';
